@@ -3,7 +3,7 @@ services:
     name: freight-rate-tracker-api
     runtime: node
     plan: free
-    buildCommand: npm ci --legacy-peer-deps && npm run db:generate && npm run build:backend
+    buildCommand: npm ci --legacy-peer-deps --include=dev && npm run db:generate && npm run build:backend
     startCommand: npm run api:start
     initialDeployHook: npm run db:push
     healthCheckPath: /api/live
