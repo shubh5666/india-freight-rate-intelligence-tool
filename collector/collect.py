@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import time
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -39,6 +39,13 @@ def fetch(url):
     if len(response.content) > 20_000_000:
         raise ValueError('Source exceeds 20 MB limit')
     return response
+
+def psycopg_compatible_url(url):
+    """Remove Prisma-only URL options before giving the DSN to psycopg."""
+    parts = urlsplit(url)
+    query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+             if key.lower() != 'pgbouncer']
+    return urlunsplit(parts._replace(query=urlencode(query, doseq=True)))
 
 def discover_bulletins(html):
     links = {urljoin(ARCHIVE, a['href']) for a in BeautifulSoup(html, 'html.parser').select('a[href]')
@@ -136,7 +143,10 @@ def store_database(reports, statuses):
     import psycopg
     url = os.environ.get('DIRECT_URL') or os.environ.get('DATABASE_URL')
     if not url: raise RuntimeError('Set DIRECT_URL or DATABASE_URL to persist observations')
-    with psycopg.connect(url) as conn:
+    # Supabase's shared transaction pooler does not support named prepared
+    # statements. Psycopg 3 prepares repeated statements automatically, and
+    # this collector executes the same INSERT many times.
+    with psycopg.connect(psycopg_compatible_url(url), prepare_threshold=None) as conn:
         with conn.cursor() as cur:
             for report in reports:
                 cur.execute('INSERT INTO "Report" (id, source, url, checksum, "collectedAt", issue, "publishedAt") VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING',
@@ -148,6 +158,96 @@ def store_database(reports, statuses):
             for status in statuses:
                 cur.execute('INSERT INTO "SourceStatus" (source,"checkedAt",ok,message) VALUES (%s,%s,%s,%s) ON CONFLICT (source) DO UPDATE SET "checkedAt"=EXCLUDED."checkedAt",ok=EXCLUDED.ok,message=EXCLUDED.message',
                             [status['source'],status['checkedAt'],status['ok'],status['message']])
+
+class SnapshotValidationError(ValueError):
+    pass
+
+class SnapshotVerificationError(RuntimeError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+def verify_snapshot_rows(report_ids):
+    import psycopg
+    url = os.environ.get('DIRECT_URL') or os.environ.get('DATABASE_URL')
+    if not url: raise RuntimeError('Set DIRECT_URL or DATABASE_URL to verify the import')
+    placeholders = ','.join(['%s'] * len(report_ids))
+    with psycopg.connect(psycopg_compatible_url(url), prepare_threshold=None) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f'SELECT (SELECT COUNT(*) FROM "Report" WHERE id IN ({placeholders})), '
+                f'(SELECT COUNT(*) FROM "Observation" WHERE "reportId" IN ({placeholders}))',
+                [*report_ids, *report_ids],
+            )
+            reports, observations = cur.fetchone()
+    return {'reports': reports, 'observations': observations}
+
+def import_snapshot(snapshot_path):
+    """Seed an empty/new database from the last complete local snapshot.
+
+    This does not fetch sources or rewrite the snapshot. Inserts are
+    idempotent, and the database transaction rolls back on any failure.
+    """
+    try:
+        snapshot = json.loads(Path(snapshot_path).read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SnapshotValidationError('Could not read a valid snapshot') from exc
+    if not isinstance(snapshot, dict):
+        raise SnapshotValidationError('Snapshot root must be an object')
+    reports = snapshot.get('reports')
+    statuses = snapshot.get('statuses')
+    required_sources = {'Shriram Finance', 'PPAC'}
+    if not isinstance(reports, list) or not reports or not isinstance(statuses, list):
+        raise SnapshotValidationError('Snapshot is missing reports or source statuses')
+    status_by_source = {s.get('source'): s for s in statuses if isinstance(s, dict)}
+    if any(source not in status_by_source or status_by_source[source].get('ok') is not True
+           for source in required_sources):
+        raise SnapshotValidationError('Snapshot does not contain successful checks for both sources')
+    report_sources = set()
+    observation_count = 0
+    required_report_fields = {'id', 'source', 'url', 'checksum', 'collectedAt', 'observations'}
+    for report in reports:
+        if not isinstance(report, dict) or not required_report_fields.issubset(report):
+            raise SnapshotValidationError('Snapshot contains an incomplete report')
+        if report['source'] not in required_sources or not isinstance(report['observations'], list):
+            raise SnapshotValidationError('Snapshot contains an unsupported report')
+        report_sources.add(report['source'])
+        observation_count += len(report['observations'])
+        for observation in report['observations']:
+            if not isinstance(observation, dict) or not {
+                'metric', 'geography', 'period', 'value', 'unit', 'kind', 'raw'
+            }.issubset(observation):
+                raise SnapshotValidationError('Snapshot contains an incomplete observation')
+    if not required_sources.issubset(report_sources) or observation_count == 0:
+        raise SnapshotValidationError('Snapshot does not contain data from both sources')
+
+    store_database(reports, statuses)
+    expected = {'reports': len(reports), 'observations': observation_count}
+    try:
+        database = verify_snapshot_rows([report['id'] for report in reports])
+    except Exception as exc:
+        raise SnapshotVerificationError(safe_sqlstate(exc)) from exc
+    if database != expected:
+        raise SnapshotVerificationError('COUNT_MISMATCH')
+    collected_at = [r['collectedAt'] for r in reports]
+    checked_at = [status_by_source[s]['checkedAt'] for s in required_sources]
+    return {
+        'status': 'success',
+        'mode': 'snapshot_import',
+        'source_fetch_performed': False,
+        'reports': len(reports),
+        'observations': observation_count,
+        'database_verified': True,
+        'report_collected_at': {'earliest': min(collected_at), 'latest': max(collected_at)},
+        'source_checked_at': {source: status_by_source[source]['checkedAt'] for source in sorted(required_sources)},
+    }
+
+def safe_sqlstate(error):
+    for attribute in ('sqlstate', 'pgcode'):
+        code = getattr(error, attribute, None)
+        if isinstance(code, str) and re.fullmatch(r'[0-9A-Z]{5}', code):
+            return code
+    return 'UNCLASSIFIED'
 
 def run(limit, write_db=True, output_dir=Path('data')):
     reports, statuses = [], []
@@ -200,6 +300,21 @@ if __name__ == '__main__':
     parser.add_argument('--limit', type=int, default=6)
     parser.add_argument('--no-db', action='store_true', help='Validate extraction without database writes')
     parser.add_argument('--output-dir', type=Path, default=Path('data'), help='Snapshot directory (default: data)')
+    parser.add_argument('--import-snapshot', type=Path, metavar='PATH',
+                        help='Import a validated snapshot into PostgreSQL without fetching sources')
     args = parser.parse_args()
     if not 1 <= args.limit <= 24: parser.error('--limit must be between 1 and 24')
-    run(args.limit, not args.no_db, args.output_dir)
+    if args.import_snapshot:
+        try:
+            print(json.dumps(import_snapshot(args.import_snapshot), indent=2))
+        except SnapshotValidationError:
+            print(json.dumps({'status': 'failed', 'category': 'snapshot_validation', 'code': 'INVALID_SNAPSHOT'}))
+            raise SystemExit(1)
+        except SnapshotVerificationError as exc:
+            print(json.dumps({'status': 'failed', 'category': 'database_verify', 'code': exc.code}))
+            raise SystemExit(1)
+        except Exception as exc:
+            print(json.dumps({'status': 'failed', 'category': 'database_write', 'code': safe_sqlstate(exc)}))
+            raise SystemExit(1)
+    else:
+        run(args.limit, not args.no_db, args.output_dir)
