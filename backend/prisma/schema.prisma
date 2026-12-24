@@ -1,0 +1,40 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+model Report {
+  id String @id
+  source String
+  url String
+  checksum String
+  collectedAt DateTime
+  issue String?
+  publishedAt String?
+  observations Observation[]
+}
+model Observation {
+  id String @id
+  reportId String
+  report Report @relation(fields: [reportId], references: [id])
+  metric String
+  geography String
+  period String
+  value Float
+  unit String
+  kind String
+  page Int?
+  raw String
+  sampleCount Int?
+  @@index([metric, period, geography])
+  @@unique([reportId, metric, geography, period])
+}
+model SourceStatus {
+  source String @id
+  checkedAt DateTime
+  ok Boolean
+  message String
+}

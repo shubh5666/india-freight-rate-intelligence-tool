@@ -1,0 +1,17 @@
+stages: [refresh]
+
+refresh_public_data:
+  stage: refresh
+  image: python:3.12-slim
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+  variables:
+    PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  cache:
+    paths: [.cache/pip]
+  before_script:
+    - python -m pip install --disable-pip-version-check -r collector/requirements.txt
+  script:
+    - python collector/collect.py --limit 12
+  timeout: 15 minutes

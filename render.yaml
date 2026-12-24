@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: freight-rate-tracker-api
+    runtime: node
+    buildCommand: npm ci --legacy-peer-deps && npm run db:generate && npm run build:backend
+    startCommand: npm run api:start
+    initialDeployHook: npm run db:push
+    healthCheckPath: /api/live
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+      - key: FRONTEND_ORIGIN
+        sync: false

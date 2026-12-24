@@ -1,0 +1,205 @@
+"""Public PDF ingestion. Run from the repository root; never bypass access controls."""
+from __future__ import annotations
+import argparse
+import calendar
+from datetime import datetime, timezone
+from hashlib import sha256
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import re
+import time
+from urllib.parse import urljoin, urlparse
+
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+import pandas as pd
+import pdfplumber
+import requests
+
+ARCHIVE = 'https://www.shriramfinance.in/corporate-stories'
+PPAC = 'https://ppac.gov.in/retail-selling-price-rsp-of-petrol-diesel-and-domestic-lpg/rsp-of-petrol-and-diesel-in-metro-cities-since-16-6-2017'
+MONTHS = {m.lower(): i for i, m in enumerate(calendar.month_abbr) if m}
+MONTH_RE = r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[- ]\d{2}(?!\d)'
+NUMBER = r'-?\d[\d,]*(?:\.\d+)?'
+
+def month(value):
+    name, year = re.split('[- ]', value.strip())
+    return f'20{year}-{MONTHS[name.lower()]:02}'
+
+def number(value):
+    return float(value.replace(',', ''))
+
+def fetch(url):
+    if urlparse(url).hostname not in {'www.shriramfinance.in', 'cdn.shriramfinance.in', 'ppac.gov.in'}:
+        raise ValueError('Source host is not allowlisted')
+    response = requests.get(url, timeout=(10, 45), headers={'User-Agent': 'FreightRateTracker/1.0 (educational public-data research)'})
+    response.raise_for_status()  # No retries around denied access, no proxy or CAPTCHA bypass.
+    if len(response.content) > 20_000_000:
+        raise ValueError('Source exceeds 20 MB limit')
+    return response
+
+def discover_bulletins(html):
+    links = {urljoin(ARCHIVE, a['href']) for a in BeautifulSoup(html, 'html.parser').select('a[href]')
+             if '.pdf' in a['href'].lower() and re.search(r'mobility|bulletin', a['href'], re.I)}
+    return sorted((u for u in links if urlparse(u).hostname == 'cdn.shriramfinance.in'), reverse=True)
+
+def pdf_pages(content):
+    with pdfplumber.open(BytesIO(content)) as pdf:
+        return [page.extract_text(x_tolerance=2, y_tolerance=3) or '' for page in pdf.pages]
+
+def record(metric, geo, period, value, unit, page, raw):
+    if not pd.notna(value) or value < 0:
+        raise ValueError('Invalid non-negative observation')
+    return dict(metric=metric, geography=geo, period=period, value=value, unit=unit,
+                kind='reported', page=page, raw=raw.strip())
+
+def parse_bulletin(pages):
+    observations = []
+    for page_no, text in enumerate(pages, 1):
+        header = None
+        scope = None
+        for line in text.splitlines():
+            line = line.replace('\u2013', '-').replace('\u2212', '-')
+            dates = re.findall(MONTH_RE, line, re.I)
+            if len(dates) == 3 and re.search(r'MoM', line, re.I):
+                header = [month(d) for d in dates]
+            if re.search(r'intra[ -]?state', line, re.I): scope = 'Intra-state'
+            if re.search(r'inter[ -]?state', line, re.I): scope = 'Inter-state'
+            lane = re.match(r'^([A-Za-z]+\s*-\s*[A-Za-z]+\s*-\s*[A-Za-z]+)\s+(.+)$', line)
+            metric, geo, unit, values = None, None, None, None
+            if lane:
+                metric, geo, unit, values = 'freight', re.sub(r'\s*-\s*', '-', lane[1]), 'INR / round trip · 18 t payload', lane[2]
+                if '18' not in text or not re.search(r'round\s*trip', text, re.I):
+                    raise ValueError('Freight rate definition changed')
+            else:
+                patterns = [
+                    (r'^Goods Carrier\s+(.+)', 'goods_sales', 'India', 'vehicles'),
+                    (r'^Volume\s*\(\s*in\s*Mn\s*\)\s+(.+)', 'fastag_volume', 'India', 'million transactions'),
+                    (r'^Values\s*\(\s*Cr\s*\)\s+(.+)', 'fastag_value', 'India', 'INR crore'),
+                    (r'^E-way bill generations\s+(.+)', 'eway_bills', scope, 'bills'),
+                ]
+                for pattern, met, geography, units in patterns:
+                    match = re.match(pattern, line, re.I)
+                    if match:
+                        metric, geo, unit, values = met, geography, units, match[1]
+                        break
+            if metric and header and geo:
+                tokens = re.findall(NUMBER + r'%?', values)
+                if len(tokens) != 5 or not tokens[2].endswith('%') or not tokens[4].endswith('%'):
+                    raise ValueError(f'Unexpected table row on page {page_no}: {line}')
+                for date, index in zip(header, [0, 1, 3]):
+                    observations.append(record(metric, geo, date, number(tokens[index]), unit, page_no, line))
+    freight = [o for o in observations if o['metric'] == 'freight']
+    if len(freight) != 33 or len({o['geography'] for o in freight}) != 11:
+        raise ValueError(f'Expected 11 freight lanes with 3 periods, found {len(freight)} observations')
+    return observations
+
+def parse_diesel(pages):
+    observations = []
+    date_re = r'\d{1,2}[-/](?:[A-Za-z]{3}|\d{1,2})[-/]\d{2,4}'
+    for page_no, text in enumerate(pages, 1):
+        for line in text.splitlines():
+            # PPAC's text layer sometimes inserts a space inside 102.12 / 95.20.
+            clean = re.sub(r'(\d)\s+(\d{1,2}\.\d{2})', r'\1\2', line)
+            dates = list(re.finditer(date_re, clean))
+            if len(dates) < 2 or not re.match(r'^\s*\d{1,2}[-/]', clean): continue
+            date_text = dates[1].group()
+            price_tokens = re.findall(r'(?<!\d)\d{2,3}\.\d{2}(?!\d)', clean[dates[1].end():])
+            if len(price_tokens) < 4: continue
+            date = pd.to_datetime(date_text, dayfirst=True).strftime('%Y-%m-%d')
+            for city, value in zip(['Delhi', 'Mumbai', 'Chennai', 'Kolkata'], price_tokens[:4]):
+                price = number(value)
+                if not 20 <= price <= 300: raise ValueError('Diesel price outside validation bounds')
+                observations.append(record('diesel', city, date, price, 'INR / litre', page_no, line))
+    if not observations: raise ValueError('No daily diesel observations parsed')
+    # A complete calendar month is required for monthly means; never forward-fill gaps.
+    df = pd.DataFrame(observations).drop_duplicates(['geography', 'period'])
+    df['month'] = df['period'].str[:7]
+    monthly = []
+    for (city, period), group in df.groupby(['geography', 'month']):
+        year, mo = map(int, period.split('-'))
+        if len(group) == calendar.monthrange(year, mo)[1]:
+            obs = record('diesel_monthly', city, period, float(group.value.mean()), 'INR / litre · monthly mean', None, 'Arithmetic mean of all daily observations in this calendar month')
+            obs.update(kind='calculated', sampleCount=len(group))
+            monthly.append(obs)
+    return df.drop(columns=['month']).to_dict('records') + monthly
+
+def make_report(source, url, content, observations, issue=None, published=None):
+    digest = sha256(content).hexdigest()
+    return dict(id=sha256((url + digest).encode()).hexdigest()[:24], source=source, url=url,
+                checksum=digest, collectedAt=datetime.now(timezone.utc).isoformat(),
+                issue=issue, publishedAt=published, observations=observations)
+
+def store_database(reports, statuses):
+    import psycopg
+    url = os.environ.get('DIRECT_URL') or os.environ.get('DATABASE_URL')
+    if not url: raise RuntimeError('Set DIRECT_URL or DATABASE_URL to persist observations')
+    with psycopg.connect(url) as conn:
+        with conn.cursor() as cur:
+            for report in reports:
+                cur.execute('INSERT INTO "Report" (id, source, url, checksum, "collectedAt", issue, "publishedAt") VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING',
+                            [report[k] for k in ['id','source','url','checksum','collectedAt','issue','publishedAt']])
+                for obs in report['observations']:
+                    key = sha256(f"{report['id']}|{obs['metric']}|{obs['geography']}|{obs['period']}".encode()).hexdigest()[:32]
+                    cur.execute('INSERT INTO "Observation" (id,"reportId",metric,geography,period,value,unit,kind,page,raw,"sampleCount") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING',
+                                [key,report['id'],obs['metric'],obs['geography'],obs['period'],obs['value'],obs['unit'],obs['kind'],obs['page'],obs['raw'],obs.get('sampleCount')])
+            for status in statuses:
+                cur.execute('INSERT INTO "SourceStatus" (source,"checkedAt",ok,message) VALUES (%s,%s,%s,%s) ON CONFLICT (source) DO UPDATE SET "checkedAt"=EXCLUDED."checkedAt",ok=EXCLUDED.ok,message=EXCLUDED.message',
+                            [status['source'],status['checkedAt'],status['ok'],status['message']])
+
+def run(limit, write_db=True, output_dir=Path('data')):
+    reports, statuses = [], []
+    for source in ['Shriram Finance', 'PPAC']:
+        errors = []
+        try:
+            if source == 'Shriram Finance':
+                links = discover_bulletins(fetch(ARCHIVE).text)[:limit]
+                if not links: raise ValueError('No bulletin links found')
+                for url in links:
+                    try:
+                        content = fetch(url).content
+                        observations = parse_bulletin(pdf_pages(content))
+                        issue = re.search(r'/files/(\d{4}-\d{2})/', url)[1]
+                        reports.append(make_report(source, url, content, observations, issue=issue))
+                    except Exception as exc: errors.append(f'{url}: {exc}')
+                    time.sleep(0.5)
+            else:
+                html = fetch(PPAC).text
+                soup = BeautifulSoup(html, 'html.parser')
+                links = [urljoin(PPAC, a['href']) for a in soup.select('a[href]') if 'DailyPriceMSHSD' in a['href']]
+                if not links: raise ValueError('Public current-price PDF link missing')
+                content = fetch(links[0]).content
+                pages = pdf_pages(content)
+                published = re.search(r'Table Posted:\s*(\d{1,2}-[A-Za-z]{3}-\d{2,4})', pages[0])
+                date = pd.to_datetime(published[1], dayfirst=True).strftime('%Y-%m-%d') if published else None
+                reports.append(make_report(source, links[0], content, parse_diesel(pages), published=date))
+        except Exception as exc: errors.append(str(exc))
+        statuses.append(dict(source=source, checkedAt=datetime.now(timezone.utc).isoformat(), ok=not errors,
+                             message='Retrieved and validated public data' if not errors else '; '.join(errors)))
+    result = dict(reports=reports, statuses=statuses)
+    print(json.dumps({'reports':len(reports), 'observations':sum(len(r['observations']) for r in reports), 'statuses':statuses}, indent=2))
+    # Keep the last complete snapshot and database state when any source fails.
+    if any(not s['ok'] for s in statuses): raise SystemExit(1)
+
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    snapshot = output / 'latest.json'
+    temporary = output / f'.latest-{os.getpid()}-{time.time_ns()}.tmp'
+    try:
+        temporary.write_text(json.dumps(result, indent=2), encoding='utf8')
+        if write_db: store_database(reports, statuses)
+        os.replace(temporary, snapshot)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+if __name__ == '__main__':
+    load_dotenv()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--limit', type=int, default=6)
+    parser.add_argument('--no-db', action='store_true', help='Validate extraction without database writes')
+    parser.add_argument('--output-dir', type=Path, default=Path('data'), help='Snapshot directory (default: data)')
+    args = parser.parse_args()
+    if not 1 <= args.limit <= 24: parser.error('--limit must be between 1 and 24')
+    run(args.limit, not args.no_db, args.output_dir)
