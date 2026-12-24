@@ -12,12 +12,33 @@ const querySchema = z.object({
   direction: z.enum(['all','up','down','flat']).default('all'),
 });
 
+const prismaConnectionCodes = new Set([
+  'P1000','P1001','P1002','P1003','P1008','P1010','P1011','P1013','P1017','P2024',
+]);
+const networkCodes = new Set([
+  'ECONNREFUSED','ECONNRESET','ETIMEDOUT','EHOSTUNREACH','ENETUNREACH',
+  'ENOTFOUND','EAI_AGAIN','ECONNABORTED','EPIPE',
+]);
+const tlsCodes = new Set([
+  'ERR_TLS_CERT_ALTNAME_INVALID','ERR_SSL_WRONG_VERSION_NUMBER',
+  'CERT_HAS_EXPIRED','DEPTH_ZERO_SELF_SIGNED_CERT','UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+]);
+
 function safeDatabaseErrorCode(error: unknown): string {
-  if (error && typeof error === 'object') {
-    const fields = error as {code?:unknown; errorCode?:unknown};
+  const pending: unknown[] = [error];
+  const seen = new Set<object>();
+  for (let depth = 0; depth < 4 && pending.length; depth++) {
+    const current = pending.shift();
+    if (!current || typeof current !== 'object' || seen.has(current)) continue;
+    seen.add(current);
+    const fields = current as {code?:unknown; errorCode?:unknown; cause?:unknown};
     for (const value of [fields.code, fields.errorCode]) {
-      if (typeof value === 'string' && /^P\d{4}$/.test(value)) return value;
+      if (typeof value !== 'string') continue;
+      if (prismaConnectionCodes.has(value)) return `PRISMA_${value}`;
+      if (networkCodes.has(value)) return `NETWORK_${value}`;
+      if (tlsCodes.has(value)) return `TLS_${value}`;
     }
+    if (fields.cause && typeof fields.cause === 'object') pending.push(fields.cause);
   }
   return 'UNCLASSIFIED';
 }
