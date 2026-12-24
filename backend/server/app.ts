@@ -11,6 +11,17 @@ const querySchema = z.object({
   search: z.string().trim().max(80).default(''),
   direction: z.enum(['all','up','down','flat']).default('all'),
 });
+
+function safeDatabaseErrorCode(error: unknown): string {
+  if (error && typeof error === 'object') {
+    const fields = error as {code?:unknown; errorCode?:unknown};
+    for (const value of [fields.code, fields.errorCode]) {
+      if (typeof value === 'string' && /^P\d{4}$/.test(value)) return value;
+    }
+  }
+  return 'UNCLASSIFIED';
+}
+
 export function createApp(db = new PrismaClient()) {
   const app = express();
   app.set('trust proxy', 1);
@@ -24,7 +35,10 @@ export function createApp(db = new PrismaClient()) {
   app.get('/api/live', (_req,res) => res.json({status:'ok'}));
   app.get('/api/health', async (_req,res) => {
     try { await db.$queryRaw`SELECT 1`; res.json({status:'ok', database:'connected'}); }
-    catch { res.status(503).json({status:'unavailable', message:'Database is unavailable.'}); }
+    catch (error) {
+      console.error('Database health check failed', {code:safeDatabaseErrorCode(error)});
+      res.status(503).json({status:'unavailable', message:'Database is unavailable.'});
+    }
   });
   app.get('/api/dashboard', async (req,res) => {
     const parsed = querySchema.safeParse(req.query);
