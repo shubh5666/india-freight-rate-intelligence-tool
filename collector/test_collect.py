@@ -76,6 +76,26 @@ class CollectorFailureTests(unittest.TestCase):
         self.assertEqual(calls[3].args[1], ['Shriram Finance', statuses[0]['checkedAt'], True, 'ok',
                                            'PPAC', statuses[1]['checkedAt'], True, 'ok'])
 
+    def test_snapshot_row_verification_counts_reports_observations_and_statuses(self):
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.return_value = (7, 14646, 2)
+        psycopg = SimpleNamespace(connect=Mock(return_value=connection))
+
+        with (
+            patch.dict(os.environ, {'DIRECT_URL': 'postgresql://example.invalid/postgres'}),
+            patch.dict(sys.modules, {'psycopg': psycopg}),
+        ):
+            result = collect.verify_snapshot_rows(['r1', 'r2'], ['PPAC', 'Shriram Finance'])
+
+        self.assertEqual(result, {'reports': 7, 'observations': 14646, 'source_statuses': 2})
+        query, parameters = cursor.execute.call_args.args
+        self.assertIn('COUNT(*) FROM "Report"', query)
+        self.assertIn('COUNT(*) FROM "Observation"', query)
+        self.assertIn('COUNT(*) FROM "SourceStatus"', query)
+        self.assertEqual(parameters, ['r1', 'r2', 'r1', 'r2', 'PPAC', 'Shriram Finance'])
+
     def test_snapshot_import_is_idempotent_path_and_does_not_fetch_sources(self):
         snapshot = {
             'reports': [
@@ -99,7 +119,9 @@ class CollectorFailureTests(unittest.TestCase):
             with (
                 patch.object(collect, 'store_database') as store_database,
                 patch.object(collect, 'fetch', side_effect=AssertionError('snapshot import must not fetch')),
-                patch.object(collect, 'verify_snapshot_rows', return_value={'reports': 2, 'observations': 2}) as verify_rows,
+                patch.object(collect, 'verify_snapshot_rows', return_value={
+                    'reports': 2, 'observations': 2, 'source_statuses': 2,
+                }) as verify_rows,
             ):
                 result = collect.import_snapshot(path)
 
@@ -108,7 +130,7 @@ class CollectorFailureTests(unittest.TestCase):
         self.assertFalse(result['source_fetch_performed'])
         self.assertTrue(result['database_verified'])
         store_database.assert_called_once_with(snapshot['reports'], snapshot['statuses'])
-        verify_rows.assert_called_once_with(['shriram-1', 'ppac-1'])
+        verify_rows.assert_called_once_with(['shriram-1', 'ppac-1'], ['PPAC', 'Shriram Finance'])
 
     def test_snapshot_import_rejects_failed_source_before_database_write(self):
         snapshot = {

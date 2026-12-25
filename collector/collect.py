@@ -193,20 +193,22 @@ class SnapshotVerificationError(RuntimeError):
         super().__init__(code)
         self.code = code
 
-def verify_snapshot_rows(report_ids):
+def verify_snapshot_rows(report_ids, sources):
     import psycopg
     url = os.environ.get('DIRECT_URL') or os.environ.get('DATABASE_URL')
     if not url: raise RuntimeError('Set DIRECT_URL or DATABASE_URL to verify the import')
-    placeholders = ','.join(['%s'] * len(report_ids))
+    report_placeholders = ','.join(['%s'] * len(report_ids))
+    source_placeholders = ','.join(['%s'] * len(sources))
     with psycopg.connect(psycopg_compatible_url(url), prepare_threshold=None) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                f'SELECT (SELECT COUNT(*) FROM "Report" WHERE id IN ({placeholders})), '
-                f'(SELECT COUNT(*) FROM "Observation" WHERE "reportId" IN ({placeholders}))',
-                [*report_ids, *report_ids],
+                f'SELECT (SELECT COUNT(*) FROM "Report" WHERE id IN ({report_placeholders})), '
+                f'(SELECT COUNT(*) FROM "Observation" WHERE "reportId" IN ({report_placeholders})), '
+                f'(SELECT COUNT(*) FROM "SourceStatus" WHERE source IN ({source_placeholders}))',
+                [*report_ids, *report_ids, *sources],
             )
-            reports, observations = cur.fetchone()
-    return {'reports': reports, 'observations': observations}
+            reports, observations, source_statuses = cur.fetchone()
+    return {'reports': reports, 'observations': observations, 'source_statuses': source_statuses}
 
 def import_snapshot(snapshot_path):
     """Seed an empty/new database from the last complete local snapshot.
@@ -248,9 +250,10 @@ def import_snapshot(snapshot_path):
         raise SnapshotValidationError('Snapshot does not contain data from both sources')
 
     store_database(reports, statuses)
-    expected = {'reports': len(reports), 'observations': observation_count}
+    expected = {'reports': len(reports), 'observations': observation_count,
+                'source_statuses': len(required_sources)}
     try:
-        database = verify_snapshot_rows([report['id'] for report in reports])
+        database = verify_snapshot_rows([report['id'] for report in reports], sorted(required_sources))
     except Exception as exc:
         raise SnapshotVerificationError(safe_sqlstate(exc)) from exc
     if database != expected:
@@ -263,6 +266,7 @@ def import_snapshot(snapshot_path):
         'source_fetch_performed': False,
         'reports': len(reports),
         'observations': observation_count,
+        'source_statuses': len(required_sources),
         'database_verified': True,
         'report_collected_at': {'earliest': min(collected_at), 'latest': max(collected_at)},
         'source_checked_at': {source: status_by_source[source]['checkedAt'] for source in sorted(required_sources)},
