@@ -2,43 +2,78 @@
 
 ## 1. What I Built and Why
 
-Submission links: [GitLab repository](https://gitlab.com/shubham-chauhan1/india-freight-rate-intelligence-tool) (owner reports it is public; anonymous access was not independently verified), [public frontend](https://india-freight-rate-intelligence-too.vercel.app/), and [Render backend](https://freight-rate-tracker-api.onrender.com). Evaluator access beyond the reported public project status has not been independently verified.
+Freight buyers often need to look through several reports to
+understand how rates are changing. I built Freight Rate Tracker to
+bring published truck-rental benchmarks and relevant market signals
+together in one place.
 
-Freight buyers need to compare lane benchmarks while understanding which signals are timely and relevant. Freight Rate Tracker is a searchable dashboard for Shriram Finance's published Indian road truck rental benchmarks, with lane history, month/year comparisons, CSV export, diesel context and source evidence for every observation. It is intended for shippers and freight marketplace teams. Values are monthly round-trip rentals for an 18-ton payload, not live spot quotes. Users can compare corridors and inspect the publisher, issue, reporting period, PDF page, original row, first collection time and latest successful source-check time. The public frontend is deployed on Vercel and the backend is deployed on Render. The saved snapshot was imported into Supabase successfully; import verification reported 7 reports, 14,646 observations and 2 source statuses. The owner reports that the hosted dashboard displayed the imported November 2026 freight data across 11 lanes; searching for Delhi returned 5 lanes. This browser result was not independently rechecked in this session. This was an import of the existing snapshot, not a fresh source collection. The owner reports that the GitLab project is public, but anonymous access was not independently verified in this review.
+The dashboard is designed for shippers and freight marketplace
+teams. Users can search lanes, compare monthly and yearly changes,
+explore rate history and inspect the source behind each observation.
+Diesel prices and national activity indicators are shown as context
+to support further investigation.
+
+The application is available at:
+
+- [Live Dashboard](https://india-freight-rate-intelligence-too.vercel.app/)
+- [GitLab Repository](https://gitlab.com/shubham-chauhan1/india-freight-rate-intelligence-tool)
+
+The hosted database contains an imported snapshot of 7 reports and
+14,646 observations. Importing the snapshot did not fetch new data.
+Automatic hosted refresh has not yet been verified.
 
 ## 2. The Sources I Found
 
-- [Shriram Finance Mobility Bulletin archive](https://www.shriramfinance.in/corporate-stories): publisher's HTML archive linking to monthly PDF bulletins. The collector discovers links from the public archive and downloads PDFs from `cdn.shriramfinance.in` using Requests and extracts tables with pdfplumber. The December 2026 bulletin reports November rates for 11 round-trip 18-ton routes and activity indicators. The archive exposes historical reports back to 2024. The publisher does not disclose sampling/weighting methodology alongside the tables, exact publication days are not assumed, and the PDF format can change. Extraction is validated against the 11-lane table shape.
-- [PPAC metro RSP page](https://ppac.gov.in/retail-selling-price-rsp-of-petrol-diesel-and-domestic-lpg/rsp-of-petrol-and-diesel-in-metro-cities-since-16-6-2017): Government of India Petroleum Planning & Analysis Cell page linking to the current public PDF. The PDF is a dated daily table for Delhi, Mumbai, Chennai and Kolkata, accessed by Requests and parsed with pdfplumber. The current report was posted 23 December 2026. It is four-metro retail context, not a route-wide fuel cost; PDFs can be large and the text layer may split digits.
+### Shriram Finance Mobility Bulletin
 
-The source choice is independent and uses original publisher/government sources. The collector uses public pages and direct PDFs, allowlists the publisher hosts, and does not submit forms or bypass access controls. Shriram Finance's [website terms](https://www.shriramfinance.in/terms-and-conditions) state that website content must not be displayed or printed in whole or part without prior written approval, and that reproduction of information or material requires prior permission. Whether those terms cover the specific bulletin observations and this dashboard use remains unconfirmed. The December 2026 bulletin PDF contains no copyright or all-rights-reserved notice in its extracted text, but this does not establish a licence. PPAC's [website policy](https://ppac.gov.in/website-policies), updated 24 December 2026, says portal material may be reproduced after proper permission, must be accurate and not misleading or derogatory, and must prominently acknowledge PPAC; third-party material needs permission from its rights holder. The PPAC daily report record has a source URL and date but no file-specific licence record. This project contains no permission or licence record covering these observations. The dashboard is publicly deployed, but reuse permission for the reported facts and intended public use remains unconfirmed. No permission is claimed. The app links to sources and stores observations/provenance.
+The [Mobility Bulletin archive](https://www.shriramfinance.in/corporate-stories)
+links to monthly PDF reports. I use these reports for truck-rental
+benchmarks and national activity indicators.
 
-I checked the [Indian Freight Index by SuperProcure](https://new.indianfreightindex.com/), which publishes monthly spot and contract benchmarks from auctions and contracts, by route/pincode and truck-size group. It says it is free to read and quote with a link; the full rate card, extended history and API are paid. Its public wording does not grant a bulk-data licence, and its spot/contract rates do not match Shriram's 18-ton round-trip measure, so it was not integrated. A [data.gov.in Delhi diesel-price resource](https://data.gov.in/resource/year-wise-details-retail-sales-price-rsp-petrol-and-diesel-delhi-01-04-2005-01-08-2023) ends in August 2023 and is quarterly, so it cannot replace current daily metro data. The OGD platform describes GODL-India with attribution and third-party exclusions; resource-specific rights remain to be confirmed. These are research alternatives, not sources used by the app.
+The collector discovers bulletin links from the archive, downloads
+the PDFs using Requests and extracts their tables with pdfplumber.
+The December 2026 bulletin reports November rates for 11 lanes.
+
+The freight figures represent 18-ton round trips. The bulletin does
+not explain its sampling method or how representative each lane is.
+Its PDF layout may also change.
+
+### PPAC Metro Retail Prices
+
+The [PPAC retail-price page](https://ppac.gov.in/retail-selling-price-rsp-of-petrol-diesel-and-domestic-lpg/rsp-of-petrol-and-diesel-in-metro-cities-since-16-6-2017)
+links to daily price PDFs for Delhi, Mumbai, Chennai and Kolkata.
+The collector retrieves the PDF and extracts the diesel-price table.
+
+These are metro retail prices. They do not represent the total fuel
+cost of a freight route.
+
+### Other Sources Considered
+
+I also reviewed [SuperProcure's Indian Freight Index](https://new.indianfreightindex.com/)
+and a [data.gov.in Delhi diesel-price resource](https://data.gov.in/resource/year-wise-details-retail-sales-price-rsp-petrol-and-diesel-delhi-01-04-2005-01-08-2023).
+The freight index uses different rate definitions, and its public
+wording does not establish a bulk-data licence. The data.gov.in
+resource ends in August 2023 and is quarterly, so neither was a
+direct replacement for the selected sources.
+
+### Source Reuse
+
+The project links to the original sources and retains attribution.
+Public reuse permission for the observations remains unconfirmed.
+[Shriram Finance's terms](https://www.shriramfinance.in/terms-and-conditions)
+and [PPAC's website policy](https://ppac.gov.in/website-policies)
+contain conditions on reuse. The project does not contain a licence
+or permission record covering these observations.
 
 ## 3. Assumptions and Judgment Calls
 
-I used reported freight lanes as the core product because the Shriram tables directly publish route benchmarks. Direction and return leg are preserved. Rates are comparable only within the publisher's stated 18-ton round-trip definition; different routes are not ranked as profitability because distances and service conditions differ. Month and year changes are calculated as `(current / comparison - 1) × 100`; absent comparisons stay unavailable. Where reports revise a historical rate, the newest bulletin vintage is selected and both values remain traceable.
+I used lane-level rental benchmarks as the main measure because they
+directly address the freight-rate question. For example, the
+December 2026 bulletin reports a Delhi–Mumbai–Delhi round-trip rental
+of INR 179,000 for November 2026, with an 18-ton payload. This is a
+published benchmark, not a live quote.
 
-Fuel prices are displayed separately by metro and daily period. Monthly averages are calculated only from a full calendar month, with every daily input present. They do not estimate route fuel expense. Goods-carrier sales, FASTag totals and e-way bill generation are contextual proxies; these national indicators do not establish lane-specific demand or available trucks. E-way bills lag the rate report and keep their original period. A no-data state is preferable to interpolation. Chosen architecture uses a Python collector, an Express REST API, Vite frontend and relational provenance in PostgreSQL. The frontend is deployed on Vercel, the backend on Render, and the saved snapshot is populated in Supabase. Automatic hosted refresh has not been verified; the successful Supabase import used the existing snapshot and did not fetch fresh source data.
+Month-on-month and year-on-year changes use:
 
-## 4. How I Used AI
-
-An OpenAI coding assistant helped inspect the assignment, find candidate sources, draft the collector, API and dashboard, and review extraction assumptions. The current coding assistant identifies itself as GPT-6. Earlier model identifiers and per-task billing are not available; no usage or cost figure is invented. AI-suggested source claims were checked against the original Shriram PDF and the PPAC PDF. For the December bulletin, extracted November 2026 Delhi–Mumbai–Delhi rate is ₹179,000 round trip and the original PDF table was independently inspected. Shriram's PDF gives diesel consumption of 8.28 million tonnes for November 2026; this is a published monthly volume, not a pump price. PPAC's daily PDF gives 23 December diesel prices of ₹95.20 Delhi, ₹97.83 Mumbai, ₹99.55 Chennai and ₹99.82 Kolkata/litre. Collector structure checks and bounds reject malformed extraction. No scraper agent or AI-powered runtime feature is used. Approximate AI cost cannot be determined from available usage/billing information. No paid local infrastructure is required. render.yaml selects the Render Free plan. Actual provider billing, Supabase/Vercel account tiers and AI spend have not been verified, so no actual running-cost total is claimed.
-
-## 5. How I Handled Messy, Missing or Conflicting Data
-
-The Shriram archive uses inconsistent PDF filenames, so links are discovered from the archive rather than fabricated from a filename template. PDFs use Indian digit grouping and text extraction sometimes separates a leading digit from a decimal; the parser normalizes this and rejects unexpected rate-row shapes. Every observation stores the report checksum, original URL, issue, report page, raw source line, period and reported/calculated label. The content-addressed report's `collectedAt` is the first collection of that identical source version; `SourceStatus.checkedAt` is the latest successful source check. Historical source vintages are preserved; differing values are surfaced as conflicts, with the newer issue selected by an explicit rule. The saved local snapshot contains seven reports and 14,646 observations covering 11 lanes and four diesel metros.
-
-PPAC's text layer can separate digits in prices. Values are normalized, checked against broad plausibility bounds and validated against the public table. Daily observations retain date and city. Monthly diesel means require complete calendar-month coverage; no daily price is silently filled. A refresh commits only when every source succeeds; a source-validation failure exits nonzero without changing the prior snapshot or database. The saved snapshot was imported successfully into Supabase, with database verification reporting 7 reports, 14,646 observations and 2 source statuses. The owner reports that the hosted dashboard displayed 11 freight lanes for November 2026, and a Delhi search returned 5 lanes; this browser result was not independently rechecked in this session. The import used the existing snapshot; it did not fetch fresh source data. Collector writes use batches of up to 500 rows, stable observation IDs, `ON CONFLICT` handling and retained report/source provenance. Automatic hosted refresh has not been verified, so the imported snapshot must not be described as a fresh or scheduled collection. Report `collectedAt` records the first collection of that exact source version; `SourceStatus.checkedAt` records the latest successful source check represented in the snapshot. These timestamps do not establish that a current hosted refresh ran. Missing values remain unavailable. Calculations show their method and inputs. Inferred business interpretation is labeled as context and not causation. Access controls, registration and CAPTCHA are not bypassed.
-
-## 6. What I Would Build With Two More Days
-
-I would add automated visual regression and extraction fixtures for several bulletin layouts, then alert on revisions or source outages. I would seek a credible public route-specific toll series and an independent freight-rate benchmark. Shriram's PDF collection currently requires full-download parsing, which is comparatively slow; a robust incremental cache and publisher-approved structured feed would reduce scheduled job time. Better publication date metadata and a documented source sampling methodology would improve freshness and interpretation.
-
-## 7. Five-Line Founder Update
-
-Deployed the public dashboard at https://india-freight-rate-intelligence-too.vercel.app/ with a Render API and Supabase data.
-Imported snapshot verification reported 7 reports, 14,646 observations and 2 source statuses.
-Owner-reported dashboard result: 11 November 2026 lanes; a Delhi search returned 5 lanes.
-Benchmarks are round-trip 18-ton rentals, not live quotes; source reuse permission remains unconfirmed.
-The import used saved data; fresh and automatic hosted refreshes are not verified.
+```text
+(current value / comparison value - 1) × 100
