@@ -139,25 +139,51 @@ def make_report(source, url, content, observations, issue=None, published=None):
                 checksum=digest, collectedAt=datetime.now(timezone.utc).isoformat(),
                 issue=issue, publishedAt=published, observations=observations)
 
+def execute_batched_insert(cur, statement_prefix, statement_suffix, rows, column_count, batch_size=500):
+    """Insert rows in bounded multi-value statements without changing their keys."""
+    if not rows:
+        return
+    row_placeholder = '(' + ','.join(['%s'] * column_count) + ')'
+    for offset in range(0, len(rows), batch_size):
+        batch = rows[offset:offset + batch_size]
+        placeholders = ','.join([row_placeholder] * len(batch))
+        parameters = [value for row in batch for value in row]
+        cur.execute(f'{statement_prefix}{placeholders}{statement_suffix}', parameters)
+
 def store_database(reports, statuses):
     import psycopg
     url = os.environ.get('DIRECT_URL') or os.environ.get('DATABASE_URL')
     if not url: raise RuntimeError('Set DIRECT_URL or DATABASE_URL to persist observations')
     # Supabase's shared transaction pooler does not support named prepared
-    # statements. Psycopg 3 prepares repeated statements automatically, and
-    # this collector executes the same INSERT many times.
+    # statements. Keep Psycopg's automatic preparation disabled for these
+    # parameterized multi-row INSERT batches.
+    report_rows = [tuple(report[k] for k in ['id','source','url','checksum','collectedAt','issue','publishedAt'])
+                   for report in reports]
+    observation_rows = []
+    for report in reports:
+        for obs in report['observations']:
+            key = sha256(f"{report['id']}|{obs['metric']}|{obs['geography']}|{obs['period']}".encode()).hexdigest()[:32]
+            observation_rows.append((key, report['id'], obs['metric'], obs['geography'], obs['period'],
+                                     obs['value'], obs['unit'], obs['kind'], obs.get('page'), obs['raw'],
+                                     obs.get('sampleCount')))
+    status_rows = [(status['source'], status['checkedAt'], status['ok'], status['message'])
+                   for status in statuses]
+
     with psycopg.connect(psycopg_compatible_url(url), prepare_threshold=None) as conn:
         with conn.cursor() as cur:
-            for report in reports:
-                cur.execute('INSERT INTO "Report" (id, source, url, checksum, "collectedAt", issue, "publishedAt") VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING',
-                            [report[k] for k in ['id','source','url','checksum','collectedAt','issue','publishedAt']])
-                for obs in report['observations']:
-                    key = sha256(f"{report['id']}|{obs['metric']}|{obs['geography']}|{obs['period']}".encode()).hexdigest()[:32]
-                    cur.execute('INSERT INTO "Observation" (id,"reportId",metric,geography,period,value,unit,kind,page,raw,"sampleCount") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING',
-                                [key,report['id'],obs['metric'],obs['geography'],obs['period'],obs['value'],obs['unit'],obs['kind'],obs['page'],obs['raw'],obs.get('sampleCount')])
-            for status in statuses:
-                cur.execute('INSERT INTO "SourceStatus" (source,"checkedAt",ok,message) VALUES (%s,%s,%s,%s) ON CONFLICT (source) DO UPDATE SET "checkedAt"=EXCLUDED."checkedAt",ok=EXCLUDED.ok,message=EXCLUDED.message',
-                            [status['source'],status['checkedAt'],status['ok'],status['message']])
+            execute_batched_insert(
+                cur,
+                'INSERT INTO "Report" (id, source, url, checksum, "collectedAt", issue, "publishedAt") VALUES ',
+                ' ON CONFLICT (id) DO NOTHING', report_rows, 7)
+            execute_batched_insert(
+                cur,
+                'INSERT INTO "Observation" (id,"reportId",metric,geography,period,value,unit,kind,page,raw,"sampleCount") VALUES ',
+                ' ON CONFLICT (id) DO NOTHING', observation_rows, 11)
+            execute_batched_insert(
+                cur,
+                'INSERT INTO "SourceStatus" (source,"checkedAt",ok,message) VALUES ',
+                ' ON CONFLICT (source) DO UPDATE SET "checkedAt"=EXCLUDED."checkedAt",ok=EXCLUDED.ok,message=EXCLUDED.message',
+                status_rows, 4)
 
 class SnapshotValidationError(ValueError):
     pass

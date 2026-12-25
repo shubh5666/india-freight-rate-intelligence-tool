@@ -32,6 +32,50 @@ class CollectorFailureTests(unittest.TestCase):
 
         psycopg.connect.assert_called_once_with('postgresql://example.invalid/postgres', prepare_threshold=None)
 
+    def test_database_writer_batches_rows_and_preserves_idempotent_provenance(self):
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        cursor = connection.cursor.return_value.__enter__.return_value
+        psycopg = SimpleNamespace(connect=Mock(return_value=connection))
+        report = {
+            'id': 'report-1', 'source': 'Shriram Finance', 'url': 'https://example.invalid/report.pdf',
+            'checksum': 'a' * 64, 'collectedAt': '2026-12-24T04:09:20+00:00',
+            'issue': '2026-11', 'publishedAt': None,
+            'observations': [
+                {'metric': 'freight', 'geography': f'Lane-{i}', 'period': '2026-11', 'value': i,
+                 'unit': 'INR', 'kind': 'reported', 'page': 2, 'raw': f'row {i}', 'sampleCount': None}
+                for i in range(501)
+            ],
+        }
+        statuses = [
+            {'source': 'Shriram Finance', 'checkedAt': '2026-12-24T04:09:29+00:00', 'ok': True, 'message': 'ok'},
+            {'source': 'PPAC', 'checkedAt': '2026-12-24T04:09:54+00:00', 'ok': True, 'message': 'ok'},
+        ]
+
+        with (
+            patch.dict(os.environ, {'DIRECT_URL': 'postgresql://example.invalid/postgres'}),
+            patch.dict(sys.modules, {'psycopg': psycopg}),
+        ):
+            collect.store_database([report], statuses)
+
+        calls = cursor.execute.call_args_list
+        self.assertEqual(len(calls), 4)  # one report, two observation batches, one status batch
+        self.assertEqual(calls[0].args[1][:7], ['report-1', 'Shriram Finance', report['url'], 'a' * 64,
+                                                report['collectedAt'], '2026-11', None])
+        self.assertIn('ON CONFLICT (id) DO NOTHING', calls[0].args[0])
+        first_observation_batch = calls[1].args[1]
+        second_observation_batch = calls[2].args[1]
+        self.assertEqual(len(first_observation_batch), 500 * 11)
+        self.assertEqual(len(second_observation_batch), 11)
+        expected_id = collect.sha256(b'report-1|freight|Lane-0|2026-11').hexdigest()[:32]
+        self.assertEqual(first_observation_batch[:11],
+                         [expected_id, 'report-1', 'freight', 'Lane-0', '2026-11', 0,
+                          'INR', 'reported', 2, 'row 0', None])
+        self.assertIn('ON CONFLICT (id) DO NOTHING', calls[1].args[0])
+        self.assertIn('row 500', second_observation_batch)
+        self.assertEqual(calls[3].args[1], ['Shriram Finance', statuses[0]['checkedAt'], True, 'ok',
+                                           'PPAC', statuses[1]['checkedAt'], True, 'ok'])
+
     def test_snapshot_import_is_idempotent_path_and_does_not_fetch_sources(self):
         snapshot = {
             'reports': [
